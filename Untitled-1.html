@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Real-Time Object Detection</title>
+
+  <!-- TensorFlow.js -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+
+  <!-- COCO-SSD -->
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      background: #0f1117;
+      color: #ffffff;
+      font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      overflow: hidden;
+    }
+
+    .app {
+      width: min(1200px, 95vw);
+      position: relative;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 16px;
+      padding: 0 4px;
+    }
+
+    .title {
+      font-size: 1.4rem;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+    }
+
+    .stats {
+      display: flex;
+      gap: 12px;
+    }
+
+    .badge {
+      background: rgba(255,255,255,0.06);
+      border: 1px solid rgba(255,255,255,0.08);
+      padding: 8px 14px;
+      border-radius: 12px;
+      font-size: 0.9rem;
+      backdrop-filter: blur(10px);
+    }
+
+    .viewer {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16/9;
+      border-radius: 18px;
+      overflow: hidden;
+      background: #000;
+      border: 1px solid rgba(255,255,255,0.08);
+      box-shadow:
+        0 0 0 1px rgba(255,255,255,0.02),
+        0 20px 50px rgba(0,0,0,0.5);
+    }
+
+    video,
+    canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+
+    canvas {
+      z-index: 2;
+    }
+
+    .overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 5;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      background: rgba(0,0,0,0.7);
+      backdrop-filter: blur(8px);
+      transition: opacity 0.3s ease;
+    }
+
+    .overlay.hidden {
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .spinner {
+      width: 70px;
+      height: 70px;
+      border: 5px solid rgba(255,255,255,0.1);
+      border-top: 5px solid #00d4ff;
+      border-radius: 50%;
+      animation: spin 1s linear infinite;
+      margin-bottom: 20px;
+    }
+
+    .status {
+      font-size: 1rem;
+      color: #d0d0d0;
+      text-align: center;
+      padding: 0 20px;
+      line-height: 1.6;
+    }
+
+    .error {
+      color: #ff7b7b;
+    }
+
+    .footer {
+      margin-top: 14px;
+      text-align: center;
+      color: rgba(255,255,255,0.5);
+      font-size: 0.85rem;
+    }
+
+    @keyframes spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    @media (max-width: 768px) {
+      .header {
+        flex-direction: column;
+        gap: 10px;
+        align-items: flex-start;
+      }
+
+      .title {
+        font-size: 1.1rem;
+      }
+
+      .badge {
+        font-size: 0.8rem;
+      }
+    }
+  </style>
+</head>
+
+<body>
+  <div class="app">
+    <div class="header">
+      <div class="title">AI Real-Time Object Detection</div>
+
+      <div class="stats">
+        <div class="badge">FPS: <span id="fps">0</span></div>
+        <div class="badge">Objects: <span id="objectCount">0</span></div>
+      </div>
+    </div>
+
+    <div class="viewer">
+      <video id="video" autoplay muted playsinline></video>
+      <canvas id="canvas"></canvas>
+
+      <div id="overlay" class="overlay">
+        <div class="spinner"></div>
+        <div id="status" class="status">Initializing AI model...</div>
+      </div>
+    </div>
+
+    <div class="footer">
+      TensorFlow.js + COCO-SSD Object Detection
+    </div>
+  </div>
+
+  <script>
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+
+    const overlay = document.getElementById("overlay");
+    const statusText = document.getElementById("status");
+
+    const fpsCounter = document.getElementById("fps");
+    const objectCounter = document.getElementById("objectCount");
+
+    let model = null;
+    let animationId = null;
+    let lastFrameTime = performance.now();
+    let fps = 0;
+    let detecting = false;
+
+    function setStatus(message, isError = false) {
+      statusText.textContent = message;
+      statusText.className = isError ? "status error" : "status";
+    }
+
+    async function setupCamera() {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: "environment",
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          },
+          audio: false
+        });
+
+        video.srcObject = stream;
+
+        return new Promise((resolve) => {
+          video.onloadedmetadata = () => {
+            resolve(video);
+          };
+        });
+      } catch (err) {
+        throw new Error(
+          "Unable to access webcam. Please allow camera permissions and reload the page."
+        );
+      }
+    }
+
+    function resizeCanvas() {
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+    }
+
+    function drawDetections(predictions) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      predictions.forEach(prediction => {
+        const [x, y, width, height] = prediction.bbox;
+
+        const confidence = (prediction.score * 100).toFixed(1);
+        const label = `${prediction.class} ${confidence}%`;
+
+        ctx.strokeStyle = "#00d4ff";
+        ctx.lineWidth = 3;
+        ctx.strokeRect(x, y, width, height);
+
+        ctx.fillStyle = "rgba(0, 212, 255, 0.95)";
+        const textWidth = ctx.measureText(label).width + 16;
+        const textHeight = 28;
+
+        ctx.fillRect(x, y - textHeight > 0 ? y - textHeight : y, textWidth, textHeight);
+
+        ctx.fillStyle = "#000";
+        ctx.font = "bold 16px Inter";
+        ctx.fillText(label, x + 8, y - 8 > 10 ? y - 8 : y + 20);
+      });
+    }
+
+    async function detectFrame() {
+      if (!model || detecting) {
+        animationId = requestAnimationFrame(detectFrame);
+        return;
+      }
+
+      detecting = true;
+
+      try {
+        const predictions = await model.detect(video, 6);
+
+        drawDetections(predictions);
+
+        objectCounter.textContent = predictions.length;
+
+        const now = performance.now();
+        fps = 1000 / (now - lastFrameTime);
+        lastFrameTime = now;
+
+        fpsCounter.textContent = Math.round(fps);
+
+      } catch (err) {
+        console.error(err);
+      }
+
+      detecting = false;
+
+      animationId = requestAnimationFrame(detectFrame);
+    }
+
+    async function init() {
+      if (
+        !navigator.mediaDevices ||
+        !navigator.mediaDevices.getUserMedia
+      ) {
+        setStatus("Your browser does not support webcam access.", true);
+        return;
+      }
+
+      try {
+        setStatus("Requesting webcam access...");
+        await setupCamera();
+
+        resizeCanvas();
+
+        window.addEventListener("resize", resizeCanvas);
+
+        setStatus("Loading AI model...");
+
+        await tf.ready();
+
+        model = await cocoSsd.load({
+          base: "lite_mobilenet_v2"
+        });
+
+        overlay.classList.add("hidden");
+
+        detectFrame();
+
+      } catch (err) {
+        console.error(err);
+
+        setStatus(err.message || "An unexpected error occurred.", true);
+      }
+    }
+
+    window.addEventListener("beforeunload", () => {
+      cancelAnimationFrame(animationId);
+
+      if (video.srcObject) {
+        video.srcObject.getTracks().forEach(track => track.stop());
+      }
+    });
+
+    init();
+  </script>
+</body>
+</html>
